@@ -13,6 +13,21 @@ const ENFORCE_GROUP_IDS = (process.env.ENFORCE_GROUP_IDS || '')
     .map(s => s.trim())
     .filter(Boolean);
 
+// Facebook Page -> WhatsApp groups broadcast. Disabled unless both are set.
+const FB_PAGE_ID = process.env.FB_PAGE_ID || '';
+const FB_PAGE_TOKEN = process.env.FB_PAGE_TOKEN || '';
+const FB_GRAPH_VERSION = process.env.FB_GRAPH_VERSION || 'v23.0';
+const FB_POLL_MINUTES = parseFloat(process.env.FB_POLL_MINUTES || '5');
+// Empty = every group the bot is in; otherwise only these group ids.
+const BROADCAST_GROUP_IDS = (process.env.BROADCAST_GROUP_IDS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+const BROADCAST_TEMPLATE = (process.env.BROADCAST_TEMPLATE || '📢 New post on our page:\n{link}')
+    .replace(/\\n/g, '\n');
+const BROADCAST_MIN_DELAY_S = parseFloat(process.env.BROADCAST_MIN_DELAY_S || '5');
+const BROADCAST_MAX_DELAY_S = parseFloat(process.env.BROADCAST_MAX_DELAY_S || '20');
+
 // Very permissive link detection: urls, domains, www, etc.
 const LINK_REGEX = /\b((https?:\/\/|www\.)[^\s]+|[a-z0-9.-]+\.(com|net|org|info|io|co|us|uk|pk|in|gov|edu|de|me|ly)(\/[^\s]*)?)\b/i;
 
@@ -159,6 +174,12 @@ async function ensureTable() {
             first_at BIGINT
         )
     `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS shared_fb_posts (
+            post_id TEXT PRIMARY KEY,
+            shared_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+    `);
 }
 
 function storageKey(groupId, userId) {
@@ -201,6 +222,27 @@ async function resetWarnings(groupId, userId) {
 // this to reach 0 so it never tears down the browser mid-deletion.
 let inFlight = 0;
 
+// True between 'ready' and a disconnect/recycle, so the Facebook poller only
+// sends while the WhatsApp session is actually usable.
+let waReady = false;
+
+// List groups straight from WhatsApp's in-memory chat store. getChats()
+// builds a full model per chat (group metadata refresh + last-message DB
+// read), which spiked Chromium's memory on the 1GB Railway box and
+// crashed the browser ("Target closed") right after startup.
+async function listGroups(c) {
+    return c.pupPage.evaluate(() =>
+        window.require('WAWebCollections').Chat.getModelsArray()
+            .filter(ch => ch.groupMetadata)
+            .map(ch => ({
+                name: ch.formattedTitle || ch.name,
+                id: ch.id._serialized,
+                // Left groups / admin-only groups we can't post in.
+                isReadOnly: Boolean(ch.isReadOnly),
+            }))
+    );
+}
+
 function registerHandlers(c) {
     c.on('qr', async (qr) => {
         // Convert the QR to a Data URL (image)
@@ -223,21 +265,15 @@ function registerHandlers(c) {
             console.error('❌ Failed to prepare Postgres storage:', e);
             process.exit(1);
         }
-        // List groups straight from WhatsApp's in-memory chat store. getChats()
-        // builds a full model per chat (group metadata refresh + last-message DB
-        // read), which spiked Chromium's memory on the 1GB Railway box and
-        // crashed the browser ("Target closed") right after startup.
         try {
-            const groups = await c.pupPage.evaluate(() =>
-                window.require('WAWebCollections').Chat.getModelsArray()
-                    .filter(ch => ch.groupMetadata)
-                    .map(ch => ({ name: ch.formattedTitle || ch.name, id: ch.id._serialized }))
-            );
+            const groups = await listGroups(c);
             console.log('📋 Groups you are in:');
-            groups.forEach(g => console.log(`${g.name} => ${g.id}`));
+            groups.forEach(g => console.log(`${g.name} => ${g.id}${g.isReadOnly ? ' (read-only)' : ''}`));
         } catch (e) {
             console.warn('Could not list groups (non-fatal):', e?.message || e);
         }
+        waReady = true;
+        startFacebookPoller();
     });
 
     c.on('message', async (msg) => {
@@ -393,13 +429,15 @@ function registerHandlers(c) {
 
     c.on('disconnected', async (reason) => {
         console.log('Disconnected:', reason);
+        waReady = false;
         // Don't leave the bot dead on an unexpected disconnect — re-initialize.
         // LocalAuth means this reconnects without a new QR scan.
         if (recycling) return; // an intentional recycle handles its own re-init
         try {
             await client.initialize();
         } catch (e) {
-            console.error('Re-initialize after disconnect failed:', e);
+            console.error('Re-initialize after disconnect failed, exiting so Railway restarts:', e);
+            process.exit(1);
         }
     });
 }
@@ -467,6 +505,12 @@ async function recycleBrowser() {
         for (let i = 0; inFlight > 0 && i < 60; i++) {
             await new Promise(r => setTimeout(r, 500));
         }
+        // A Facebook broadcast paces its sends over minutes; let it finish
+        // (up to ~15 min) so the browser isn't torn down mid-broadcast.
+        for (let i = 0; fbBusy && i < 900; i++) {
+            await new Promise(r => setTimeout(r, 1000));
+        }
+        waReady = false;
         console.log(`♻️  Recycling browser to release memory (every ${RECYCLE_HOURS}h)…`);
         try {
             await client.destroy();
@@ -485,7 +529,8 @@ async function recycleBrowser() {
             registerHandlers(client);
             await client.initialize();
         } catch (e2) {
-            console.error('Re-init after failed recycle also failed:', e2);
+            console.error('Re-init after failed recycle also failed, exiting so Railway restarts:', e2);
+            process.exit(1);
         }
     } finally {
         recycling = false;
@@ -496,16 +541,140 @@ if (RECYCLE_HOURS > 0) {
     setInterval(recycleBrowser, RECYCLE_HOURS * 60 * 60 * 1000).unref();
 }
 
-// Last-resort safety nets: a stray rejection/exception in the WhatsApp page
-// layer should be logged, not silently wedge or kill the bot. Railway's
-// ON_FAILURE restart policy still covers a true fatal crash.
+// ---------------------------------------------------------------------------
+// Facebook Page -> WhatsApp groups. Polls the Page's latest posts via the
+// Graph API and sends each new post's link to the groups, once.
+// ---------------------------------------------------------------------------
+// Sentinel row marking that existing posts were recorded on first run, so an
+// empty table (or a Page with no posts yet) never triggers a backlog blast.
+const FB_SEED_MARKER = '__seeded__';
+let fbPollerStarted = false;
+let fbBusy = false;
+
+async function fetchLatestPosts() {
+    const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(FB_PAGE_ID)}/posts` +
+        `?fields=id,permalink_url,created_time,message,is_published&limit=5` +
+        `&access_token=${encodeURIComponent(FB_PAGE_TOKEN)}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || body.error) {
+        throw new Error(`Graph API ${res.status}: ${body.error?.message || res.statusText}`);
+    }
+    return (body.data || [])
+        .filter(p => p.is_published !== false && p.permalink_url)
+        // Oldest first, so several new posts go out in the order they were made.
+        .sort((a, b) => new Date(a.created_time) - new Date(b.created_time));
+}
+
+function formatBroadcast(post) {
+    const firstLine = (post.message || '').split('\n')[0].trim();
+    return BROADCAST_TEMPLATE
+        .split('{link}').join(post.permalink_url)
+        .split('{message}').join(firstLine);
+}
+
+async function broadcastToGroups(text) {
+    let groups = await listGroups(client);
+    if (BROADCAST_GROUP_IDS.length) {
+        groups = groups.filter(g => BROADCAST_GROUP_IDS.includes(g.id));
+    }
+    groups = groups.filter(g => !g.isReadOnly);
+
+    let sent = 0, failed = 0;
+    for (let i = 0; i < groups.length; i++) {
+        const g = groups[i];
+        if (!waReady) {
+            console.warn(`[FB] WhatsApp went offline mid-broadcast; stopped after ${sent} group(s).`);
+            break;
+        }
+        try {
+            await client.sendMessage(g.id, text, { sendSeen: false });
+            sent++;
+            console.log(`[FB] Sent to "${g.name}" (${g.id})`);
+        } catch (e) {
+            failed++;
+            console.warn(`[FB] Failed to send to "${g.name}" (${g.id}):`, e?.message || e);
+        }
+        // Randomised gap between groups: fast identical sends to many groups
+        // is what gets a WhatsApp number flagged.
+        if (i < groups.length - 1) {
+            const delayS = BROADCAST_MIN_DELAY_S +
+                Math.random() * Math.max(0, BROADCAST_MAX_DELAY_S - BROADCAST_MIN_DELAY_S);
+            await new Promise(r => setTimeout(r, delayS * 1000));
+        }
+    }
+    console.log(`[FB] Broadcast done: ${sent} sent, ${failed} failed, ${groups.length} targeted.`);
+}
+
+async function pollFacebook() {
+    // Checked and set synchronously so a recycle can't slip in between.
+    if (fbBusy || recycling || !waReady) return;
+    fbBusy = true;
+    try {
+        const posts = await fetchLatestPosts();
+
+        const seeded = await pool.query('SELECT 1 FROM shared_fb_posts WHERE post_id = $1', [FB_SEED_MARKER]);
+        if (!seeded.rows.length) {
+            for (const id of [FB_SEED_MARKER, ...posts.map(p => p.id)]) {
+                await pool.query('INSERT INTO shared_fb_posts(post_id) VALUES($1) ON CONFLICT DO NOTHING', [id]);
+            }
+            console.log(`[FB] First run: recorded ${posts.length} existing post(s) without sending.`);
+            return;
+        }
+
+        for (const post of posts) {
+            if (!waReady) return;
+            // Claim the post before sending so a crash/restart mid-broadcast
+            // can't send it a second time.
+            const claimed = await pool.query(
+                'INSERT INTO shared_fb_posts(post_id) VALUES($1) ON CONFLICT DO NOTHING RETURNING post_id',
+                [post.id]
+            );
+            if (!claimed.rows.length) continue;
+            console.log(`[FB] New post ${post.id}: ${post.permalink_url}`);
+            await broadcastToGroups(formatBroadcast(post));
+        }
+    } catch (e) {
+        console.error('[FB] Poll failed:', e?.message || e);
+    } finally {
+        fbBusy = false;
+    }
+}
+
+function startFacebookPoller() {
+    if (fbPollerStarted) return; // 'ready' fires again after every recycle
+    if (!FB_PAGE_ID || !FB_PAGE_TOKEN) {
+        console.log('[FB] FB_PAGE_ID / FB_PAGE_TOKEN not set — Facebook broadcast disabled.');
+        return;
+    }
+    fbPollerStarted = true;
+    console.log(`[FB] Polling Page ${FB_PAGE_ID} every ${FB_POLL_MINUTES} min` +
+        (BROADCAST_GROUP_IDS.length ? ` -> ${BROADCAST_GROUP_IDS.length} group(s).` : ' -> all groups.'));
+    pollFacebook();
+    setInterval(pollFacebook, FB_POLL_MINUTES * 60 * 1000).unref();
+}
+
+// Last-resort safety nets: a stray rejection in the WhatsApp page layer is
+// logged, not fatal. An uncaught exception leaves the process in an unknown
+// state, so exit non-zero and let Railway's restart policy bring it back.
 process.on('unhandledRejection', (reason) => {
     console.error('Unhandled promise rejection:', reason);
 });
 process.on('uncaughtException', (err) => {
-    console.error('Uncaught exception:', err);
+    console.error('Uncaught exception, exiting so Railway restarts:', err);
+    process.exit(1);
+});
+// All our timers are unref()'d, so the Chromium connection is the only thing
+// keeping Node alive. If the browser dies silently, the event loop empties and
+// Node would exit 0 ("Completed" on Railway). Treat that as a failure instead.
+process.on('beforeExit', () => {
+    console.error('Event loop emptied (browser connection gone), exiting so Railway restarts.');
+    process.exit(1);
 });
 
 registerHandlers(client);
 startMemoryHarness();
-client.initialize();
+client.initialize().catch((e) => {
+    console.error('Initial initialize failed, exiting so Railway restarts:', e);
+    process.exit(1);
+});
